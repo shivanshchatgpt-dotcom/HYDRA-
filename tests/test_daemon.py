@@ -14,13 +14,16 @@ import http.client
 import json
 import os
 import stat
+import sys
+import time
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from hydra.daemon import DEFAULT_BIND, DEFAULT_PORT, make_server, validate_bind
+from hydra.daemon import DEFAULT_BIND, DEFAULT_PORT, MAX_OUTPUT_BYTES, _run_command, make_server, validate_bind
 from hydra.memory_store import MemoryStore
 from hydra.security import (
     check_command_blocked,
@@ -219,6 +222,49 @@ class MemoryStoreTests(unittest.TestCase):
                 store.close()
 
 
+class CommandOutputTests(unittest.TestCase):
+    def run_python(self, source: str, timeout: int = 5) -> dict:
+        with tempfile.TemporaryDirectory() as directory:
+            return _run_command(
+                [sys.executable, "-c", source], Path(directory), timeout,
+                dict(os.environ),
+            )
+
+    def test_both_streams_are_capped_independently(self):
+        result = self.run_python(
+            "import sys; sys.stdout.write('a' * 2000000); "
+            "sys.stderr.write('b' * 2000000)"
+        )
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(result["stdout"], "a" * MAX_OUTPUT_BYTES)
+        self.assertEqual(result["stderr"], "b" * MAX_OUTPUT_BYTES)
+        self.assertTrue(result["truncated"])
+        self.assertFalse(result["timed_out"])
+
+    def test_exact_limit_is_not_truncated(self):
+        result = self.run_python(f"print('a' * {MAX_OUTPUT_BYTES}, end='')")
+        self.assertEqual(len(result["stdout"]), MAX_OUTPUT_BYTES)
+        self.assertFalse(result["truncated"])
+
+    def test_invalid_utf8_cannot_expand_past_response_limit(self):
+        result = self.run_python(
+            f"import sys; sys.stdout.buffer.write(bytes([255]) * {MAX_OUTPUT_BYTES})"
+        )
+        self.assertLessEqual(len(result["stdout"].encode("utf-8")), MAX_OUTPUT_BYTES)
+        self.assertTrue(result["truncated"])
+
+    def test_timeout_after_both_pipes_close(self):
+        started = time.monotonic()
+        result = self.run_python("import os, time; os.close(1); os.close(2); time.sleep(10)", timeout=1)
+        self.assertTrue(result["timed_out"])
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_partial_output_preserved_on_timeout(self):
+        result = self.run_python("import time; print('started', flush=True); time.sleep(10)", timeout=1)
+        self.assertEqual(result["stdout"], "started\n")
+        self.assertTrue(result["timed_out"])
+
+
 class HttpDaemonTests(unittest.TestCase):
     """End-to-end tests against a real daemon instance."""
 
@@ -309,6 +355,16 @@ class HttpDaemonTests(unittest.TestCase):
             "path": "sub/new.txt", "content": "fresh\n"})
         self.assertEqual(status, 200)
         self.assertTrue((self.ws / "sub" / "new.txt").exists())
+
+    def test_read_caps_bytes_before_loading_file(self):
+        (self.ws / "large.txt").write_bytes(b"a" * 100_000)
+        # Path.read_bytes would load the entire file before applying the cap.
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded read")):
+            status, body = self.request("POST", "/read", {"path": "large.txt", "max_bytes": 128})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["content"], "a" * 128)
+        self.assertTrue(body["truncated"])
+        self.assertEqual(body["size"], 100_000)
 
     def test_http_jail_escapes_refused(self):
         for path in ("../outside.txt", "/etc/passwd"):

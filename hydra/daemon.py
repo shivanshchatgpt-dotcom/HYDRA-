@@ -25,6 +25,7 @@ import base64
 import ipaddress
 import json
 import os
+import selectors
 import signal
 import subprocess
 import sys
@@ -553,7 +554,8 @@ class HydraHandler(BaseHTTPRequestHandler):
             self._audit("/read", False, reason="not_found", path=rel[:256])
             self._send_json(404, {"ok": False, "error": "not a file"})
             return
-        data = path.read_bytes()[: max_bytes + 1]
+        with path.open("rb") as source:
+            data = source.read(max_bytes + 1)
         truncated = len(data) > max_bytes
         data = data[:max_bytes]
         content = data.decode("utf-8", errors="replace")
@@ -1580,13 +1582,12 @@ def _entry(path: Path, root: Path) -> dict:
 def _run_command(
     argv: list[str], cwd: Path, timeout: int, env: dict[str, str]
 ) -> dict:
-    """Run one command (already blocklist-approved) with timeout +
-    output truncation.
+    """Run an approved command with bounded output and a wall-clock timeout.
 
-    ``argv`` is either ["/bin/sh", "-c", command] or a bwrap-wrapped
-    equivalent built by hydra.sandbox. No TTY, stdin closed, own
-    process group so a timeout kills the whole pipeline (not just
-    the shell).
+    Drain both pipes concurrently, retaining only the first MAX_OUTPUT_BYTES
+    from each. Continue draining discarded output so a noisy child cannot
+    block on a full pipe. On timeout, kill the process group and allow a
+    short, bounded drain period for any remaining output.
     """
     proc = subprocess.Popen(
         argv,
@@ -1596,35 +1597,90 @@ def _run_command(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
-        text=True,
-        errors="replace",
+        bufsize=0,
     )
+    streams = {"stdout": bytearray(), "stderr": bytearray()}
+    truncated = False
     timed_out = False
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    deadline = time.monotonic() + timeout
+
+    def kill_group() -> None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
-            proc.kill()
-        stdout, stderr = proc.communicate()
+            if proc.poll() is None:
+                proc.kill()
 
-    def _truncate(text: str) -> tuple[str, bool]:
-        data = text.encode("utf-8", errors="replace")
-        if len(data) > MAX_OUTPUT_BYTES:
-            cut = data[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
-            return cut, True
-        return text, False
+    try:
+        with selectors.DefaultSelector() as selector:
+            assert proc.stdout is not None and proc.stderr is not None
+            for name in streams:
+                pipe = getattr(proc, name)
+                os.set_blocking(pipe.fileno(), False)
+                selector.register(pipe, selectors.EVENT_READ, name)
 
-    stdout, trunc_out = _truncate(stdout or "")
-    stderr, trunc_err = _truncate(stderr or "")
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if timed_out:
+                        # A descendant may still hold a pipe open. Do not
+                        # let it extend the request indefinitely.
+                        truncated = True
+                        break
+                    timed_out = True
+                    kill_group()
+                    deadline = time.monotonic() + 1.0
+                    continue
+
+                for key, _ in selector.select(remaining):
+                    try:
+                        chunk = os.read(key.fd, 64 * 1024)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    buffer = streams[key.data]
+                    room = MAX_OUTPUT_BYTES - len(buffer)
+                    buffer.extend(chunk[:room])
+                    if len(chunk) > room:
+                        truncated = True
+
+        if not timed_out:
+            # Both pipes can close before the process actually exits.
+            try:
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_group()
+    finally:
+        if proc.poll() is None:
+            kill_group()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        proc.wait()
+
+    def decode_output(buffer: bytearray) -> str:
+        nonlocal truncated
+        # Preserve the previous text-mode newline behaviour and apply the
+        # cap after decoding as well (replacement characters can expand).
+        output = buffer.decode("utf-8", errors="replace")
+        output = output.replace("\r\n", "\n").replace("\r", "\n")
+        encoded = output.encode("utf-8")
+        if len(encoded) > MAX_OUTPUT_BYTES:
+            truncated = True
+            output = encoded[:MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
+        return output
+
+    stdout = decode_output(streams["stdout"])
+    stderr = decode_output(streams["stderr"])
     return {
         "stdout": stdout,
         "stderr": stderr,
         "returncode": proc.returncode,
         "timed_out": timed_out,
-        "truncated": trunc_out or trunc_err,
+        "truncated": truncated,
     }
 
 

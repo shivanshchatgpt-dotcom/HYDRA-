@@ -1,16 +1,20 @@
-# HYDRA v0.4 — Laptop Harness (Tailscale + Dumb Daemon)
+# HYDRA — Local Execution Harness
 
-> **Mikey (in the cloud) is the brain. This daemon is only the body.**
-> The daemon never thinks, never calls a model, never goes on the internet.
-> It only runs the exact file / shell / memory / screen / browser /
-> video operations Mikey asks for, inside one workspace folder (plus opt-in
-> screen/input control and loopback-only browser control), with a
-> blocklist and an audit log.
+HYDRA connects a remote AI assistant to an Arch Linux workstation through a
+small, auditable Python daemon. The assistant handles planning; HYDRA performs
+explicitly requested operations and returns the results. It does not run a
+language model or make independent decisions.
+
+The project is designed around a simple principle: remote automation should
+remain observable and locally controllable. Tailscale provides the private
+network, and a bearer token authenticates requests. The default bind address
+is loopback; public exposure is not recommended.
 
 ## What this is
 
-A small, auditable Python daemon that runs on Baji's laptop (Arch Linux,
-KDE Plasma, Wayland) and gives Mikey a *virtual body* on that laptop:
+HYDRA targets Baji's Arch Linux, KDE Plasma and Wayland setup. Its core API
+uses Python's standard library, with optional system tools for desktop,
+browser and media workflows.
 
 - Mikey talks to the daemon over HTTP+JSON, through the **private
   Tailscale network** (never the public internet by default).
@@ -33,9 +37,10 @@ KDE Plasma, Wayland) and gives Mikey a *virtual body* on that laptop:
   persistent the same way: six-step workflows checkpointed in
   `video.db`, resumable explicitly after a restart, one render at a
   time, with a disk-space guard — see `docs/VIDEO_SETUP.md`.
-- Every request needs a bearer token, stays inside the workspace jail,
-  passes a visible command blocklist, and is written to an audit log
-  (before the response is sent).
+- Protected endpoints require a bearer token. File operations resolve paths
+  against the workspace; command execution also applies a blocklist. Requests
+  are audited. The blocklist is not a security sandbox, and shell commands
+  run with the daemon user's permissions unless sandboxing is requested.
 - **Web search + fetch, on request only.** `POST /web/search` (DuckDuckGo
   HTML: no API key, no account, no cookies) and `POST /web/fetch` (one
   GET, capped, HTML reduced to text). Outbound requests are
@@ -304,6 +309,29 @@ HYDRA was originally a planning document for an AI clipping system.
 The original README is preserved verbatim at
 `docs/CLIPPING_PLAN_ARCHIVED.md` (archived 2026-11-15, when HYDRA was
 repurposed into this harness). Nothing was deleted from git history.
+
+## Development and testing
+
+Python 3.11 or later is required. Run the core test suite from the repository
+root; it uses temporary workspaces and a local test daemon:
+
+```bash
+python3 -m unittest tests.test_daemon tests.test_web -v
+```
+
+To exercise the full suite, including optional system integrations:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Some integration tests require tools such as bubblewrap, FFmpeg or a compatible
+media renderer. Review the test output for skipped or unavailable integrations.
+
+The `/read` endpoint loads at most the requested byte limit plus one byte to
+identify truncation. Synchronous `/exec` retains at most 200 KiB from each
+output stream while draining excess output. These limits reduce memory usage;
+they do not replace process isolation or OS-level resource limits.
 
 ## Files
 
