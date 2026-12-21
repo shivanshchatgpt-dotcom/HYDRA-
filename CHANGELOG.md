@@ -3,6 +3,18 @@
 All notable changes. Versions follow the daemon's `VERSION` in
 `hydra/daemon.py` / `hydra/__init__.py`.
 
+## Unreleased
+
+Fixed:
+
+- Apply the requested byte limit before reading file contents into memory.
+- Bound synchronous command output while draining both streams, preserving
+  partial output on timeout without waiting indefinitely for inherited pipes.
+
+Documentation:
+
+- Clarify the trust boundary, optional isolation, and local test commands.
+
 ## 0.5.0 — 2026-11-18
 
 Added:
